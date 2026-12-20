@@ -1,0 +1,5 @@
+playwright
+beautifulsoup4
+asyncpg
+google-genai
+pydantic
