@@ -19,37 +19,37 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # ==========================================
 TARGET_CATEGORIES = [
     {
-        "category_node_id": "88365844031",  # Update with exact Amazon.in Muesli Bestseller Node ID
+        "category_node_id": "88365844031",
         "category_name": "Muesli",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/88365844031",
     },
-        {
-        "category_node_id": "4859539031",  # Update with exact Amazon.in Muesli Bestseller Node ID
+    {
+        "category_node_id": "4859539031",
         "category_name": "Muesli",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/4859539031",
     },
-        {
-        "category_node_id": "4859540031",  # Update with exact Amazon.in Muesli Bestseller Node ID
+    {
+        "category_node_id": "4859540031",
         "category_name": "Muesli",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/4859540031",
     },
-        {
-        "category_node_id": "4859543031",  # Update with exact Amazon.in Muesli Bestseller Node ID
+    {
+        "category_node_id": "4859543031",
         "category_name": "Muesli",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/4859543031",
     },
     {
-        "category_node_id": "88365846031",  # Update with exact Amazon.in Oats Bestseller Node ID
+        "category_node_id": "88365846031",
         "category_name": "Oats",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/88365846031",
     },
     {
-        "category_node_id": "88365845031",  # Update with exact Amazon.in Oats Bestseller Node ID
+        "category_node_id": "88365845031",
         "category_name": "Oats",
         "department_name": "Grocery & Gourmet Foods",
         "bestseller_url": "https://www.amazon.in/gp/bestsellers/grocery/88365845031",
@@ -430,24 +430,25 @@ async def upsert_record(pool: asyncpg.Pool, category_node_id: str, rank: int, da
 
 async def run_daily_agent():
     today_ist = datetime.now(IST).date()
+
     clean_url = DATABASE_URL.strip().strip('"').strip("'").replace("[", "").replace("]", "")
-if "@" not in clean_url or "://" not in clean_url:
-    raise ValueError("DATABASE_URL is missing scheme or '@'. Check GitHub Secret.")
+    if "@" not in clean_url or "://" not in clean_url:
+        raise ValueError("DATABASE_URL is missing scheme or '@'. Check GitHub Secret.")
 
-scheme_and_creds, host_and_db = clean_url.rsplit("@", 1)
-creds = scheme_and_creds.split("://", 1)[1]
-db_user, db_pass = creds.split(":", 1)
-host_port, db_name = host_and_db.split("/", 1)
-db_host, db_port = host_port.split(":", 1)
+    scheme_and_creds, host_and_db = clean_url.rsplit("@", 1)
+    creds = scheme_and_creds.split("://", 1)[1]
+    db_user, db_pass = creds.split(":", 1)
+    host_port, db_name = host_and_db.split("/", 1)
+    db_host, db_port = host_port.split(":", 1)
 
-print(f"Connecting to host={db_host} port={db_port} db={db_name} user={db_user}")
-pool = await asyncpg.create_pool(
-    user=db_user,
-    password=db_pass,
-    database=db_name,
-    host=db_host,
-    port=int(db_port),
-)
+    print(f"Connecting to host={db_host} port={db_port} db={db_name} user={db_user}")
+    pool = await asyncpg.create_pool(
+        user=db_user,
+        password=db_pass,
+        database=db_name,
+        host=db_host,
+        port=int(db_port),
+    )
     gemini_calls = 0
 
     async with async_playwright() as p:
@@ -466,7 +467,7 @@ pool = await asyncpg.create_pool(
                     ON CONFLICT (category_node_id) DO NOTHING;
                 """, cat["category_node_id"], cat["category_name"], cat["department_name"], cat["bestseller_url"])
 
-            print(f"[{datetime.now(IST)}] Scraping {cat['category_name']}...")
+            print(f"[{datetime.now(IST)}] Scraping {cat['category_name']} (Node {cat['category_node_id']})...")
             asins = await fetch_bestseller_asins(page, cat["bestseller_url"], max_items=100)
 
             for item in asins:
