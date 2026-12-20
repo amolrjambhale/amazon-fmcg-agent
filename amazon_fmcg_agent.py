@@ -430,7 +430,24 @@ async def upsert_record(pool: asyncpg.Pool, category_node_id: str, rank: int, da
 
 async def run_daily_agent():
     today_ist = datetime.now(IST).date()
-    pool = await asyncpg.create_pool(DATABASE_URL)
+    clean_url = DATABASE_URL.strip().strip('"').strip("'").replace("[", "").replace("]", "")
+if "@" not in clean_url or "://" not in clean_url:
+    raise ValueError("DATABASE_URL is missing scheme or '@'. Check GitHub Secret.")
+
+scheme_and_creds, host_and_db = clean_url.rsplit("@", 1)
+creds = scheme_and_creds.split("://", 1)[1]
+db_user, db_pass = creds.split(":", 1)
+host_port, db_name = host_and_db.split("/", 1)
+db_host, db_port = host_port.split(":", 1)
+
+print(f"Connecting to host={db_host} port={db_port} db={db_name} user={db_user}")
+pool = await asyncpg.create_pool(
+    user=db_user,
+    password=db_pass,
+    database=db_name,
+    host=db_host,
+    port=int(db_port),
+)
     gemini_calls = 0
 
     async with async_playwright() as p:
