@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
 import os
 import random
 import re
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import asyncpg
 from bs4 import BeautifulSoup
@@ -58,8 +59,8 @@ TARGET_CATEGORIES = [
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/fmcg_intel")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")  # Free-tier default
-GEMINI_CALL_DELAY_SEC = float(os.getenv("GEMINI_CALL_DELAY_SEC", "6.5"))  # Keeps free tier under ~10 RPM
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_CALL_DELAY_SEC = float(os.getenv("GEMINI_CALL_DELAY_SEC", "6.5"))
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -68,70 +69,32 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 # MODULE 2: PYDANTIC SCHEMA FOR GEMINI API
 # ==========================================
 class StatutoryProductMetadata(BaseModel):
-    manufacturer_name: Optional[str] = Field(
-        default=None,
-        description="Legal entity name from the 'Manufacturer' row ONLY. Do not copy brand or marketer if distinct. Null if absent."
-    )
-    manufacturer_address_raw: Optional[str] = Field(
-        default=None,
-        description="Full street address, city, state, and PIN code of the manufacturer. Null if absent."
-    )
-    manufacturer_city: Optional[str] = Field(
-        default=None,
-        description="City parsed from the manufacturer address. Null if absent."
-    )
-    manufacturer_state: Optional[str] = Field(
-        default=None,
-        description="Indian state parsed from the manufacturer address. Null if absent."
-    )
-    manufacturer_pincode: Optional[str] = Field(
-        default=None,
-        description="6-digit Indian PIN code parsed from the manufacturer address. Null if absent."
-    )
-    packer_name: Optional[str] = Field(
-        default=None,
-        description="Legal entity name from the 'Packer' row. Null if absent."
-    )
-    packer_address_raw: Optional[str] = Field(
-        default=None,
-        description="Full address of the packer. Null if absent."
-    )
-    importer_name: Optional[str] = Field(
-        default=None,
-        description="Legal entity name from the 'Importer' row, if present. Null if absent."
-    )
-    country_of_origin: Optional[str] = Field(
-        default=None,
-        description="Country of origin (e.g., 'India'). Null if absent."
-    )
-    fssai_license_number: Optional[str] = Field(
-        default=None,
-        description="Exact 14-digit FSSAI license number if present anywhere in the text. Null if absent."
-    )
-    variant_flavor: Optional[str] = Field(
-        default=None,
-        description="Flavor parsed from product title (e.g., 'Dark Chocolate', 'Fruit & Nut', 'Classic Rolled'). Null if absent."
-    )
-    product_form: Optional[str] = Field(
-        default=None,
-        description="Physical form (e.g., 'Rolled Oats', 'Steel-Cut', 'Instant Oats', 'Crunchy Muesli', 'Granola'). Null if absent."
-    )
+    manufacturer_name: Optional[str] = Field(default=None)
+    manufacturer_address_raw: Optional[str] = Field(default=None)
+    manufacturer_city: Optional[str] = Field(default=None)
+    manufacturer_state: Optional[str] = Field(default=None)
+    manufacturer_pincode: Optional[str] = Field(default=None)
+    packer_name: Optional[str] = Field(default=None)
+    packer_address_raw: Optional[str] = Field(default=None)
+    importer_name: Optional[str] = Field(default=None)
+    country_of_origin: Optional[str] = Field(default=None)
+    fssai_license_number: Optional[str] = Field(default=None)
+    variant_flavor: Optional[str] = Field(default=None)
+    product_form: Optional[str] = Field(default=None)
 
 
 def extract_metadata_with_gemini(
     title: str, brand: str, raw_details_text: str, fssai_context: str
 ) -> Optional[StatutoryProductMetadata]:
-    """Calls the free-tier Gemini API with structured JSON output to parse statutory fields."""
     if not gemini_client:
         return None
 
     prompt = f"""
 You are a strict Indian FMCG compliance data parser.
 Extract statutory manufacturer, packer, importer, FSSAI license, and variant metadata from the Amazon India product listing below.
-
 RULES:
-- Never guess, infer, or fabricate missing values. Return null if a field is not explicitly present.
-- Strictly separate Manufacturer, Packer, and Importer. Do NOT copy Brand Name into Manufacturer Name unless explicitly stated as the Manufacturer.
+- Never guess or fabricate missing values. Return null if absent.
+- Strictly separate Manufacturer, Packer, and Importer. Do NOT copy Brand Name into Manufacturer Name unless explicitly stated.
 - Only return an FSSAI license number if it is an exact 14-digit number.
 
 PRODUCT TITLE: {title}
@@ -156,7 +119,7 @@ ADDITIONAL FSSAI / BULLET TEXT:
 
 
 # ==========================================
-# MODULE 3: BASIC PARSING UTILITIES
+# MODULE 3: PARSING & HASHING UTILITIES
 # ==========================================
 def parse_price(text: Optional[str]) -> Optional[float]:
     if not text:
@@ -199,16 +162,72 @@ def parse_net_weight_grams(title_or_size: str) -> Optional[float]:
     return None
 
 
+def compute_metadata_hash(data: Dict[str, Any]) -> str:
+    """Computes a stable SHA-256 hash of product/manufacturer metadata."""
+    parts = [
+        str(data.get("brand_name") or ""),
+        str(data.get("product_title") or ""),
+        str(data.get("variant_flavor") or ""),
+        str(data.get("product_form") or ""),
+        str(data.get("manufacturer_name") or ""),
+        str(data.get("manufacturer_address_raw") or ""),
+        str(data.get("packer_name") or ""),
+        str(data.get("fssai_license_number") or ""),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def detect_snapshot_changes(prev: Optional[asyncpg.Record], curr: Dict[str, Any], rank: int) -> Tuple[bool, List[str]]:
+    """Compares latest stored snapshot with current scrape. Returns (has_changed, change_labels)."""
+    if prev is None:
+        return True, ["NEW_ENTRY"]
+
+    changes = []
+    if prev["bestseller_rank_in_category"] != rank:
+        changes.append("RANK")
+    if (prev["mrp_inr"] is None) != (curr["mrp_inr"] is None) or (
+        prev["mrp_inr"] is not None and curr["mrp_inr"] is not None and float(prev["mrp_inr"]) != float(curr["mrp_inr"])
+    ):
+        changes.append("MRP")
+    if (prev["sale_price_inr"] is None) != (curr["sale_price_inr"] is None) or (
+        prev["sale_price_inr"] is not None and curr["sale_price_inr"] is not None and float(prev["sale_price_inr"]) != float(curr["sale_price_inr"])
+    ):
+        changes.append("PRICE")
+    if prev["amazon_bought_past_month_raw"] != curr["amazon_bought_past_month_raw"]:
+        changes.append("VOLUME")
+    if prev["availability_status"] != curr["availability_status"]:
+        changes.append("AVAILABILITY")
+    if prev["buy_box_seller_name"] != curr["buy_box_seller_name"]:
+        changes.append("SELLER")
+    if (prev["star_rating"] is None) != (curr["star_rating"] is None) or (
+        prev["star_rating"] is not None and curr["star_rating"] is not None and float(prev["star_rating"]) != float(curr["star_rating"])
+    ):
+        changes.append("RATING")
+    if prev["total_ratings_count"] != curr["total_ratings_count"]:
+        changes.append("REVIEW_COUNT")
+
+    return (len(changes) > 0), changes
+
+
 # ==========================================
-# MODULE 4: DATABASE LOOKUP FOR SMART CACHING
+# MODULE 4: DATABASE LOOKUPS FOR DEDUPLICATION
 # ==========================================
 async def needs_gemini_enrichment(pool: asyncpg.Pool, asin: str) -> bool:
-    """Returns True only if the ASIN is new or missing manufacturer_name."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT manufacturer_name FROM dim_products WHERE asin = $1", asin
         )
         return (row is None) or (row["manufacturer_name"] is None)
+
+
+async def get_latest_snapshot(pool: asyncpg.Pool, category_node_id: str, asin: str) -> Optional[asyncpg.Record]:
+    async with pool.acquire() as conn:
+        return await conn.fetchrow("""
+            SELECT * FROM fact_daily_snapshots
+            WHERE category_node_id = $1 AND asin = $2
+            ORDER BY snapshot_date DESC
+            LIMIT 1
+        """, category_node_id, asin)
 
 
 # ==========================================
@@ -362,45 +381,65 @@ async def parse_pdp(page, asin: str, call_gemini: bool) -> Dict[str, Any]:
 
 
 # ==========================================
-# MODULE 6: DATABASE UPSERT & RUNNER
+# MODULE 6: DEDUPLICATED DATABASE UPSERT
 # ==========================================
-async def upsert_record(pool: asyncpg.Pool, category_node_id: str, rank: int, data: Dict[str, Any], snapshot_date):
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO dim_products (
-                asin, brand_name, product_title, variant_flavor, product_form,
-                variant_pack_size_raw, net_weight_grams, is_high_protein, is_refined_sugar_free,
-                manufacturer_name, manufacturer_address_raw, manufacturer_city,
-                manufacturer_state, manufacturer_pincode, packer_name, packer_address_raw,
-                importer_name, country_of_origin, fssai_license_number, last_updated_at
-            ) VALUES (
-                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW()
-            )
-            ON CONFLICT (asin) DO UPDATE SET
-                product_title = EXCLUDED.product_title,
-                variant_flavor = COALESCE(EXCLUDED.variant_flavor, dim_products.variant_flavor),
-                product_form = COALESCE(EXCLUDED.product_form, dim_products.product_form),
-                manufacturer_name = COALESCE(EXCLUDED.manufacturer_name, dim_products.manufacturer_name),
-                manufacturer_address_raw = COALESCE(EXCLUDED.manufacturer_address_raw, dim_products.manufacturer_address_raw),
-                manufacturer_city = COALESCE(EXCLUDED.manufacturer_city, dim_products.manufacturer_city),
-                manufacturer_state = COALESCE(EXCLUDED.manufacturer_state, dim_products.manufacturer_state),
-                manufacturer_pincode = COALESCE(EXCLUDED.manufacturer_pincode, dim_products.manufacturer_pincode),
-                packer_name = COALESCE(EXCLUDED.packer_name, dim_products.packer_name),
-                packer_address_raw = COALESCE(EXCLUDED.packer_address_raw, dim_products.packer_address_raw),
-                importer_name = COALESCE(EXCLUDED.importer_name, dim_products.importer_name),
-                fssai_license_number = COALESCE(EXCLUDED.fssai_license_number, dim_products.fssai_license_number),
-                last_updated_at = NOW();
-        """,
-            data["asin"], data["brand_name"], data["product_title"],
-            data["variant_flavor"], data["product_form"],
-            data["variant_pack_size_raw"], data["net_weight_grams"],
-            data["is_high_protein"], data["is_refined_sugar_free"],
-            data["manufacturer_name"], data["manufacturer_address_raw"], data["manufacturer_city"],
-            data["manufacturer_state"], data["manufacturer_pincode"],
-            data["packer_name"], data["packer_address_raw"],
-            data["importer_name"], data["country_of_origin"], data["fssai_license_number"]
-        )
+async def upsert_if_changed(
+    pool: asyncpg.Pool, category_node_id: str, rank: int, data: Dict[str, Any], snapshot_date
+) -> str:
+    """Updates dim_products only if metadata hash changed; inserts snapshot & change log only if data changed."""
+    meta_hash = compute_metadata_hash(data)
 
+    async with pool.acquire() as conn:
+        # 1. Deduplicate dim_products via metadata_hash
+        existing_prod = await conn.fetchrow(
+            "SELECT metadata_hash FROM dim_products WHERE asin = $1", data["asin"]
+        )
+        if existing_prod is None or existing_prod["metadata_hash"] != meta_hash:
+            await conn.execute("""
+                INSERT INTO dim_products (
+                    asin, brand_name, product_title, variant_flavor, product_form,
+                    variant_pack_size_raw, net_weight_grams, is_high_protein, is_refined_sugar_free,
+                    manufacturer_name, manufacturer_address_raw, manufacturer_city,
+                    manufacturer_state, manufacturer_pincode, packer_name, packer_address_raw,
+                    importer_name, country_of_origin, fssai_license_number, metadata_hash, last_updated_at
+                ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW()
+                )
+                ON CONFLICT (asin) DO UPDATE SET
+                    product_title = EXCLUDED.product_title,
+                    variant_flavor = COALESCE(EXCLUDED.variant_flavor, dim_products.variant_flavor),
+                    product_form = COALESCE(EXCLUDED.product_form, dim_products.product_form),
+                    manufacturer_name = COALESCE(EXCLUDED.manufacturer_name, dim_products.manufacturer_name),
+                    manufacturer_address_raw = COALESCE(EXCLUDED.manufacturer_address_raw, dim_products.manufacturer_address_raw),
+                    manufacturer_city = COALESCE(EXCLUDED.manufacturer_city, dim_products.manufacturer_city),
+                    manufacturer_state = COALESCE(EXCLUDED.manufacturer_state, dim_products.manufacturer_state),
+                    manufacturer_pincode = COALESCE(EXCLUDED.manufacturer_pincode, dim_products.manufacturer_pincode),
+                    packer_name = COALESCE(EXCLUDED.packer_name, dim_products.packer_name),
+                    packer_address_raw = COALESCE(EXCLUDED.packer_address_raw, dim_products.packer_address_raw),
+                    importer_name = COALESCE(EXCLUDED.importer_name, dim_products.importer_name),
+                    fssai_license_number = COALESCE(EXCLUDED.fssai_license_number, dim_products.fssai_license_number),
+                    metadata_hash = EXCLUDED.metadata_hash,
+                    last_updated_at = NOW();
+            """,
+                data["asin"], data["brand_name"], data["product_title"],
+                data["variant_flavor"], data["product_form"],
+                data["variant_pack_size_raw"], data["net_weight_grams"],
+                data["is_high_protein"], data["is_refined_sugar_free"],
+                data["manufacturer_name"], data["manufacturer_address_raw"], data["manufacturer_city"],
+                data["manufacturer_state"], data["manufacturer_pincode"],
+                data["packer_name"], data["packer_address_raw"],
+                data["importer_name"], data["country_of_origin"], data["fssai_license_number"],
+                meta_hash
+            )
+
+    # 2. Deduplicate fact_daily_snapshots by comparing against the most recent row
+    prev_snap = await get_latest_snapshot(pool, category_node_id, data["asin"])
+    has_changed, change_labels = detect_snapshot_changes(prev_snap, data, rank)
+
+    if not has_changed:
+        return "UNCHANGED_SKIPPED"
+
+    async with pool.acquire() as conn:
         await conn.execute("""
             INSERT INTO fact_daily_snapshots (
                 snapshot_date, category_node_id, asin, bestseller_rank_in_category,
@@ -413,11 +452,17 @@ async def upsert_record(pool: asyncpg.Pool, category_node_id: str, rank: int, da
             )
             ON CONFLICT (snapshot_date, category_node_id, asin) DO UPDATE SET
                 bestseller_rank_in_category = EXCLUDED.bestseller_rank_in_category,
+                mrp_inr = EXCLUDED.mrp_inr,
                 sale_price_inr = EXCLUDED.sale_price_inr,
                 discount_pct = EXCLUDED.discount_pct,
                 price_per_kg_inr = EXCLUDED.price_per_kg_inr,
+                amazon_bought_past_month_raw = EXCLUDED.amazon_bought_past_month_raw,
                 est_monthly_units_sold = EXCLUDED.est_monthly_units_sold,
-                est_monthly_gmv_inr = EXCLUDED.est_monthly_gmv_inr;
+                est_monthly_gmv_inr = EXCLUDED.est_monthly_gmv_inr,
+                star_rating = EXCLUDED.star_rating,
+                total_ratings_count = EXCLUDED.total_ratings_count,
+                availability_status = EXCLUDED.availability_status,
+                buy_box_seller_name = EXCLUDED.buy_box_seller_name;
         """,
             snapshot_date, category_node_id, data["asin"], rank,
             data["mrp_inr"], data["sale_price_inr"], data["discount_inr"], data["discount_pct"],
@@ -427,7 +472,33 @@ async def upsert_record(pool: asyncpg.Pool, category_node_id: str, rank: int, da
             data["availability_status"], data["buy_box_seller_name"], data["is_fba_prime"]
         )
 
+        # 3. Record exact change event for dashboard alerts
+        await conn.execute("""
+            INSERT INTO fact_change_events (
+                event_date, category_node_id, asin, change_types,
+                prev_rank, new_rank, prev_sale_price_inr, new_sale_price_inr,
+                prev_units_sold, new_units_sold, prev_availability, new_availability
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            ON CONFLICT (event_date, category_node_id, asin) DO UPDATE SET
+                change_types = EXCLUDED.change_types,
+                new_rank = EXCLUDED.new_rank,
+                new_sale_price_inr = EXCLUDED.new_sale_price_inr,
+                new_units_sold = EXCLUDED.new_units_sold,
+                new_availability = EXCLUDED.new_availability;
+        """,
+            snapshot_date, category_node_id, data["asin"], ", ".join(change_labels),
+            prev_snap["bestseller_rank_in_category"] if prev_snap else None, rank,
+            prev_snap["sale_price_inr"] if prev_snap else None, data["sale_price_inr"],
+            prev_snap["est_monthly_units_sold"] if prev_snap else None, data["est_monthly_units_sold"],
+            prev_snap["availability_status"] if prev_snap else None, data["availability_status"]
+        )
 
+    return f"UPDATED({','.join(change_labels)})"
+
+
+# ==========================================
+# MODULE 7: MAIN DAILY RUNNER
+# ==========================================
 async def run_daily_agent():
     today_ist = datetime.now(IST).date()
 
@@ -449,7 +520,9 @@ async def run_daily_agent():
         host=db_host,
         port=int(db_port),
     )
+
     gemini_calls = 0
+    scraped_today_cache: Dict[str, Dict[str, Any]] = {}  # Same-day in-run ASIN deduplication
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -471,25 +544,34 @@ async def run_daily_agent():
             asins = await fetch_bestseller_asins(page, cat["bestseller_url"], max_items=100)
 
             for item in asins:
+                asin = item["asin"]
+                rank = item["rank"]
                 try:
-                    enrich = await needs_gemini_enrichment(pool, item["asin"])
-                    data = await parse_pdp(page, item["asin"], call_gemini=enrich)
-                    if enrich and gemini_client:
-                        gemini_calls += 1
-                    await upsert_record(pool, cat["category_node_id"], item["rank"], data, today_ist)
-                    tag = "AI-PARSED" if enrich else "CACHED"
-                    print(f"  ✓ [{tag}] Rank #{item['rank']} | {item['asin']} | ₹{data['sale_price_inr']} | {data['manufacturer_name']}")
+                    # Deduplicate PDP scrape if already fetched earlier in today's run
+                    if asin in scraped_today_cache:
+                        data = scraped_today_cache[asin]
+                        scrape_tag = "DEDUP-MEM"
+                    else:
+                        enrich = await needs_gemini_enrichment(pool, asin)
+                        data = await parse_pdp(page, asin, call_gemini=enrich)
+                        scraped_today_cache[asin] = data
+                        if enrich and gemini_client:
+                            gemini_calls += 1
+                        scrape_tag = "AI-PARSED" if enrich else "CACHED-META"
+
+                    db_status = await upsert_if_changed(pool, cat["category_node_id"], rank, data, today_ist)
+                    print(f"  ✓ [{scrape_tag} | {db_status}] Rank #{rank} | {asin} | ₹{data['sale_price_inr']}")
                 except Exception as e:
                     async with pool.acquire() as conn:
                         await conn.execute(
                             "INSERT INTO scrape_error_logs (url, asin, error_type, error_message) VALUES ($1,$2,$3,$4)",
-                            f"https://www.amazon.in/dp/{item['asin']}", item["asin"], type(e).__name__, str(e)
+                            f"https://www.amazon.in/dp/{asin}", asin, type(e).__name__, str(e)
                         )
-                    print(f"  ✗ Error on {item['asin']}: {e}")
+                    print(f"  ✗ Error on {asin}: {e}")
 
         await browser.close()
     await pool.close()
-    print(f"[{datetime.now(IST)}] Done. Total Gemini API calls used today: {gemini_calls}")
+    print(f"[{datetime.now(IST)}] Done. Unique ASINs scraped today: {len(scraped_today_cache)} | Gemini calls: {gemini_calls}")
 
 
 if __name__ == "__main__":
