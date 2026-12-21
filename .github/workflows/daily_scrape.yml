@@ -3,7 +3,7 @@ name: Daily Amazon India FMCG Scrape
 on:
   schedule:
     # 00:30 UTC = 06:00 AM IST every day
-    - cron: '30 0 * * *'
+    - cron: '30 5 * * *'
   workflow_dispatch: # Allows manual test run anytime
 
 jobs:
